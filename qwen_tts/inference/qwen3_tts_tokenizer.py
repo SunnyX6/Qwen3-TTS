@@ -141,7 +141,9 @@ class Qwen3TTSTokenizer:
         resolved_model_ref = resolve_pretrained_model_ref(pretrained_model_name_or_path, models_dir=models_dir)
         _register_tokenizer_classes(resolved_model_ref)
 
-        inst.feature_extractor = AutoFeatureExtractor.from_pretrained(resolved_model_ref)
+        inst.feature_extractor = AutoFeatureExtractor.from_pretrained(
+            resolved_model_ref, local_files_only=kwargs.get("local_files_only", False),
+        )
         inst.model = AutoModel.from_pretrained(resolved_model_ref, **kwargs)
         inst.config = inst.model.config
 

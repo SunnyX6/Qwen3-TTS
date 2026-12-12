@@ -100,7 +100,7 @@ huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice --local-dir ./mode
 huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir ./models/Qwen3-TTS-12Hz-0.6B-Base
 ```
 
-When running from the project root, the Python loaders and demo CLI prefer the local `./models` directory. For example, `Qwen/Qwen3-TTS-12Hz-1.7B-Base` will first resolve to `./models/Qwen3-TTS-12Hz-1.7B-Base` if that folder exists; simple names like `Qwen3-TTS-12Hz-1.7B-Base` are also resolved from `./models` by default. The FastAPI service is stricter: API requests still need the supported full official `modelId` values, but those ids are resolved against the local `./models/<model-leaf>` directories.
+上面的手动下载示例用于独立 SDK 和演示。HTTP 服务使用完整 `modelId`，启动时自动准备 `<model-dir>/<完整仓库 ID>/` 中的模型，详细参数见 [API.md](./API.md)。
 
 
 ## Quickstart
@@ -129,74 +129,42 @@ If you want to develop or modify the code locally, install from source in editab
 ```bash
 git clone https://github.com/QwenLM/Qwen3-TTS.git
 cd Qwen3-TTS
-pip install -e ".[runtime]"
+pip install -e ".[inference]"
 ```
 
-If you want to run the API server from source, install the API dependencies as well:
+本地 HTTP 服务使用 uv 管理项目内的 `py312`，直接运行启动脚本即可准备环境：
 
 ```bash
-pip install -e ".[runtime,api]"
+./start_api_linux.sh
 ```
 
-If you also want to use `POST /api/translate`, install the ASR dependencies:
+Windows 使用 `start_api_windows.bat`。脚本只准备环境并透传参数；所有参数及默认模型定义在 Python `main.py`。Python 在主模型、分词器、ASR 下载完成后启动 HTTP，默认端口 `8000`。
+
+默认下载来源为 ModelScope，可通过参数改用 Hugging Face：
 
 ```bash
-pip install -e ".[runtime,api,asr]"
+./start_api_linux.sh --download-source huggingface
 ```
 
-For the translate API, the project now prefers local ASR model directories under `./models/asr` when they exist:
+ASR 使用完整仓库 ID，默认 ModelScope 模型为 `keepitsimple/faster-whisper-large-v3`，Hugging Face 模型为 `Systran/faster-whisper-large-v3`。模型目录为：
 
 ```text
-./models/asr/faster-whisper/<modelSize>
+./models/asr/<完整仓库 ID>/
 ```
 
-Recommended manual download examples:
-
-```bash
-# faster-whisper medium (ModelScope)
-pip install -U modelscope
-modelscope download --model Systran/faster-whisper-medium \
-  --local_dir ./models/asr/faster-whisper/medium
-
-# faster-whisper medium (Hugging Face)
-pip install -U "huggingface_hub[cli]"
-huggingface-cli download Systran/faster-whisper-medium \
-  --local-dir ./models/asr/faster-whisper/medium
-
-# faster-whisper large-v2 (ModelScope)
-modelscope download --model Systran/faster-whisper-large-v2 \
-  --local_dir ./models/asr/faster-whisper/large-v2
-
-# faster-whisper large-v2 (Hugging Face)
-huggingface-cli download Systran/faster-whisper-large-v2 \
-  --local-dir ./models/asr/faster-whisper/large-v2
-
-# faster-whisper large-v3 (ModelScope)
-modelscope download --model Systran/faster-whisper-large-v3 \
-  --local_dir ./models/asr/faster-whisper/large-v3
-
-# faster-whisper large-v3 (Hugging Face)
-huggingface-cli download Systran/faster-whisper-large-v3 \
-  --local-dir ./models/asr/faster-whisper/large-v3
-
-# faster-whisper large-v3-turbo (Hugging Face)
-huggingface-cli download Systran/faster-whisper-large-v3-turbo \
-  --local-dir ./models/asr/faster-whisper/large-v3-turbo
-```
-
-The included launcher scripts (`start_api_linux.sh` and `start_api_windows.bat`) only use the project-local Conda environment at `./py312`. If you want to start the API through those scripts, create `py312` in the repository root, install a matching PyTorch build first, and then install `.[runtime,api]`. The scripts ask whether to enable FlashAttention: choose `Y` to use it, or choose `N` to start with `--no-flash-attn`.
+`POST /api/transcribe` 的 `modelId` 必须与启动配置一致。语言不参与模型名称转换，执行请求时不触发下载。
 
 Device selection is platform-aware:
 
 - CUDA is used on Linux/Windows/macOS when the current PyTorch build exposes CUDA devices.
 - MPS is only used on macOS when `torch.backends.mps` is available.
-- If neither CUDA nor MPS is available, startup asks whether to continue on CPU.
+- If neither CUDA nor MPS is available, the API uses CPU.
 
-The API now keeps the control plane in the main process and runs a main-process GPU queue. Each runtime request still gets a fresh worker process, and that worker exits when the request finishes so runtime resources are released between requests. `--max-gpu-queue-size` defaults to `2`, which means up to 2 waiting GPU jobs can be queued behind the active one.
+TTS、ASR 和训练使用同一个串行请求队列。启动时准备模型文件，请求执行时才加载权重。`--clear-vram` 默认开启，`--no-clear-vram` 保留当前模型供后续复用。`--max-queue-size` 默认为 `2`，即最多允许两个请求等待。
 
 `torchaudio` is required by the 25Hz tokenizer path. Install a matching PyTorch + torchaudio build from the official PyTorch selector before using this feature.
 
-If API startup keeps the default `--flash-attn`, the server now fails fast when `flash_attn` is missing or broken and asks you to install it in the current environment instead of deferring that error until the first generation request.
+HTTP 默认关闭 FlashAttention。显式传入 `--flash-attn` 时，需要 CUDA 设备及已安装的 FlashAttention；条件不满足则停止启动。
 
 Additionally, we recommend using FlashAttention 2 to reduce GPU memory usage.
 

@@ -4,10 +4,11 @@ import json
 import shutil
 import tempfile
 import threading
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 
 def _ensure_dir(path: Path) -> Path:
@@ -24,10 +25,15 @@ def _read_json(path: Path, default: Any = None) -> Any:
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
     _ensure_dir(path.parent)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp_file:
-        json.dump(payload, tmp_file, ensure_ascii=False, indent=2)
-        tmp_path = Path(tmp_file.name)
-    tmp_path.replace(path)
+    tmp_file = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    tmp_path = Path(tmp_file.name)
+    try:
+        with tmp_file:
+            json.dump(payload, tmp_file, ensure_ascii=False, indent=2)
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink()
+        raise
 
 
 def _make_voice_id() -> str:
@@ -38,55 +44,66 @@ def _make_voice_id() -> str:
 @dataclass(frozen=True)
 class VoiceRecord:
     voice_id: str
-    speaker: str
-    train_model_id: Optional[str]
+    train_name: str
+    train_model_id: str
     speak_model_id: str
     path: str
     enabled: bool
     created_at: str
-    source_task_id: Optional[str] = None
-    tokenizer_type: Optional[str] = None
-    tts_model_type: Optional[str] = None
+    tokenizer_type: str
+    tts_model_type: str
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "VoiceRecord":
+        expected_fields = {
+            "voiceId",
+            "trainName",
+            "trainModelId",
+            "speakModelId",
+            "path",
+            "enabled",
+            "createdAt",
+            "tokenizerType",
+            "ttsModelType",
+        }
+        if set(payload) != expected_fields:
+            raise ValueError("Voice registry entry has invalid fields")
+        text_fields = expected_fields - {"enabled"}
+        if any(not isinstance(payload[field], str) or not payload[field].strip() for field in text_fields):
+            raise ValueError("Voice registry text fields must be non-empty strings")
+        if type(payload["enabled"]) is not bool:
+            raise ValueError("Voice registry enabled must be a boolean")
         return cls(
-            voice_id=str(payload["voiceId"]),
-            speaker=str(payload["speaker"]),
-            train_model_id=(
-                str(payload.get("trainModelId")).strip()
-                if payload.get("trainModelId") is not None
-                else None
-            ),
-            speak_model_id=str(payload["speakModelId"]),
-            path=str(payload["path"]),
-            enabled=bool(payload.get("enabled", True)),
-            created_at=str(payload["createdAt"]),
-            source_task_id=payload.get("sourceTaskId"),
-            tokenizer_type=payload.get("tokenizerType"),
-            tts_model_type=payload.get("ttsModelType"),
+            voice_id=payload["voiceId"],
+            train_name=payload["trainName"],
+            train_model_id=payload["trainModelId"],
+            speak_model_id=payload["speakModelId"],
+            path=payload["path"],
+            enabled=payload["enabled"],
+            created_at=payload["createdAt"],
+            tokenizer_type=payload["tokenizerType"],
+            tts_model_type=payload["ttsModelType"],
         )
 
     def to_payload(self) -> dict[str, Any]:
         payload = asdict(self)
         return {
             "voiceId": payload["voice_id"],
-            "speaker": payload["speaker"],
+            "trainName": payload["train_name"],
             "trainModelId": payload["train_model_id"],
             "speakModelId": payload["speak_model_id"],
             "path": payload["path"],
             "enabled": payload["enabled"],
             "createdAt": payload["created_at"],
-            "sourceTaskId": payload["source_task_id"],
             "tokenizerType": payload["tokenizer_type"],
             "ttsModelType": payload["tts_model_type"],
         }
 
 
 class VoiceRegistry:
-    def __init__(self, voices_dir: Path):
-        self.voices_dir = _ensure_dir(voices_dir.resolve())
-        self.index_path = self.voices_dir / "index.json"
+    def __init__(self, train_dir: Path):
+        self.train_dir = _ensure_dir(train_dir.resolve())
+        self.index_path = self.train_dir / "index.json"
         self._lock = threading.Lock()
         if not self.index_path.exists():
             _write_json_atomic(self.index_path, {"schemaVersion": 1, "voices": []})
@@ -111,101 +128,136 @@ class VoiceRegistry:
         with self._lock:
             return self._find_by_voice_id_locked(voice_id)
 
-    def find_by_speaker(self, speaker: str, *, speak_model_id: Optional[str] = None) -> Optional[VoiceRecord]:
-        normalized = speaker.strip().lower()
+    def find_by_train_name(self, train_name: str, *, speak_model_id: Optional[str] = None) -> Optional[VoiceRecord]:
+        normalized = train_name.strip().lower()
         if not normalized:
             return None
         with self._lock:
-            return self._find_by_speaker_locked(normalized, speak_model_id=speak_model_id)
+            return self._find_by_train_name_locked(normalized, speak_model_id=speak_model_id)
 
-    def require_speaker(self, speaker: str, *, speak_model_id: Optional[str] = None) -> VoiceRecord:
-        record = self.find_by_speaker(speaker, speak_model_id=speak_model_id)
+    def require_train_name(self, train_name: str, *, speak_model_id: Optional[str] = None) -> VoiceRecord:
+        record = self.find_by_train_name(train_name, speak_model_id=speak_model_id)
         if record is None:
-            raise ValueError(f"Unknown custom speaker: {speaker}")
+            raise ValueError(f"音色不存在：{train_name}")
         return record
 
-    def assert_speaker_available(
+    def assert_train_name_available(
         self,
-        speaker: str,
+        train_name: str,
         *,
         speak_model_id: Optional[str] = None,
         builtin_speakers: Optional[Iterable[str]] = None,
     ) -> None:
-        normalized = speaker.strip().lower()
-        if not normalized:
-            raise ValueError("Speaker name is required")
-        if builtin_speakers is not None:
-            builtin_set = {str(item).strip().lower() for item in builtin_speakers if str(item).strip()}
-            if normalized in builtin_set:
-                raise ValueError(f"Speaker name already conflicts with built-in speaker: {speaker}")
-        existing = self.find_by_speaker(speaker, speak_model_id=speak_model_id)
-        if existing is not None:
-            raise ValueError(f"Speaker name already exists: {speaker}")
+        normalized = train_name.strip().lower()
+        with self._lock:
+            self._assert_available_locked(normalized, train_name, speak_model_id, builtin_speakers)
+
+    @contextmanager
+    def training_directory(self) -> Iterator[Path]:
+        package_dir = self.train_dir / _make_voice_id()
+        package_dir.mkdir()
+        try:
+            yield package_dir
+        except BaseException:
+            shutil.rmtree(package_dir)
+            raise
 
     def register(
         self,
         *,
         package_dir: Path,
-        speaker: str,
-        train_model_id: Optional[str],
+        train_name: str,
+        train_model_id: str,
         speak_model_id: str,
-        source_task_id: Optional[str],
-        tokenizer_type: Optional[str],
-        tts_model_type: Optional[str],
+        tokenizer_type: str,
+        tts_model_type: str,
+        slot_id: int,
+        adapter_type: str,
+        lora_rank: int,
+        ensure_active: Callable[[], None],
         builtin_speakers: Optional[Iterable[str]] = None,
     ) -> VoiceRecord:
         package_dir = package_dir.resolve()
-        if not package_dir.exists():
-            raise FileNotFoundError(f"Voice package directory not found: {package_dir}")
+        if package_dir.parent != self.train_dir:
+            raise ValueError("音色包必须直接写入训练输出目录")
 
         with self._lock:
-            normalized = speaker.strip().lower()
-            if not normalized:
-                raise ValueError("Speaker name is required")
-            if builtin_speakers is not None:
-                builtin_set = {str(item).strip().lower() for item in builtin_speakers if str(item).strip()}
-                if normalized in builtin_set:
-                    raise ValueError(f"Speaker name already conflicts with built-in speaker: {speaker}")
-            if self._find_by_speaker_locked(normalized, speak_model_id=speak_model_id) is not None:
-                raise ValueError(f"Speaker name already exists: {speaker}")
-            voice_id = _make_voice_id()
-            target_dir = self.voices_dir / voice_id
-            shutil.copytree(package_dir, target_dir)
-            record = VoiceRecord(
-                voice_id=voice_id,
-                speaker=speaker,
-                train_model_id=(str(train_model_id).strip() if train_model_id is not None else None),
-                speak_model_id=speak_model_id,
-                path=str(target_dir),
-                enabled=True,
-                created_at=datetime.now().isoformat(),
-                source_task_id=source_task_id,
-                tokenizer_type=tokenizer_type,
-                tts_model_type=tts_model_type,
+            ensure_active()
+            normalized = train_name.strip().lower()
+            self._assert_available_locked(normalized, train_name, speak_model_id, builtin_speakers)
+            record = self._record(
+                package_dir,
+                train_name,
+                train_model_id,
+                speak_model_id,
+                tokenizer_type,
+                tts_model_type,
             )
-            meta_payload = {
-                "voiceId": record.voice_id,
-                "speaker": record.speaker,
-                "trainModelId": record.train_model_id,
-                "speakModelId": record.speak_model_id,
-                "path": record.path,
-                "enabled": record.enabled,
-                "createdAt": record.created_at,
-                "sourceTaskId": record.source_task_id,
-                "tokenizerType": record.tokenizer_type,
-                "ttsModelType": record.tts_model_type,
-            }
-            _write_json_atomic(target_dir / "meta.json", meta_payload)
-
+            self._write_meta(record, slot_id, adapter_type, lora_rank)
             index = self._load_index_locked()
             index["voices"].append(record.to_payload())
+            ensure_active()
             _write_json_atomic(self.index_path, index)
             return record
+
+    def _assert_available_locked(
+        self,
+        normalized: str,
+        train_name: str,
+        speak_model_id: Optional[str],
+        builtin_speakers: Optional[Iterable[str]],
+    ) -> None:
+        if not normalized:
+            raise ValueError("训练名称不能为空")
+        builtin = {str(item).strip().lower() for item in builtin_speakers or [] if str(item).strip()}
+        if normalized in builtin:
+            raise ValueError(f"训练名称与内置音色冲突：{train_name}")
+        if self._find_by_train_name_locked(normalized, speak_model_id=speak_model_id) is not None:
+            raise ValueError(f"训练名称已存在：{train_name}")
+
+    def _record(
+        self,
+        target_dir: Path,
+        train_name: str,
+        train_model_id: str,
+        speak_model_id: str,
+        tokenizer_type: str,
+        tts_model_type: str,
+    ) -> VoiceRecord:
+        return VoiceRecord(
+            voice_id=target_dir.name,
+            train_name=train_name,
+            train_model_id=train_model_id,
+            speak_model_id=speak_model_id,
+            path=str(target_dir),
+            enabled=True,
+            created_at=datetime.now().isoformat(),
+            tokenizer_type=tokenizer_type,
+            tts_model_type=tts_model_type,
+        )
+
+    def _write_meta(self, record: VoiceRecord, slot_id: int, adapter_type: str, lora_rank: int) -> None:
+        meta = {
+            "schemaVersion": 1,
+            "voiceId": record.voice_id,
+            "trainName": record.train_name,
+            "trainModelId": record.train_model_id,
+            "speakModelId": record.speak_model_id,
+            "path": record.path,
+            "enabled": record.enabled,
+            "createdAt": record.created_at,
+            "tokenizerType": record.tokenizer_type,
+            "ttsModelType": record.tts_model_type,
+            "slotId": slot_id,
+            "adapterType": adapter_type,
+            "loraRank": lora_rank,
+        }
+        _write_json_atomic(Path(record.path) / "meta.json", meta)
 
     def delete(self, voice_id: str) -> VoiceRecord:
         voice_id = voice_id.strip()
         if not voice_id:
-            raise ValueError("voiceId is required")
+            raise ValueError("voiceId must not be empty")
 
         with self._lock:
             index = self._load_index_locked()
@@ -218,22 +270,43 @@ class VoiceRegistry:
                     continue
                 remaining.append(payload)
             if removed is None:
-                raise FileNotFoundError(f"Unknown voiceId: {voice_id}")
+                raise FileNotFoundError(f"Voice not found: {voice_id}")
+            voice_dir = Path(removed.path).resolve()
+            if voice_dir != self.train_dir / removed.voice_id:
+                raise ValueError(f"Voice path does not match voiceId: {voice_id}")
+            deleting_dir = self.train_dir / f".{voice_id}.deleting"
+            if deleting_dir.exists():
+                raise FileExistsError(f"Voice deletion is already in progress: {voice_id}")
+            if not voice_dir.is_dir():
+                raise FileNotFoundError(f"Voice package not found: {voice_id}")
+            voice_dir.replace(deleting_dir)
             index["voices"] = remaining
-            _write_json_atomic(self.index_path, index)
+            try:
+                _write_json_atomic(self.index_path, index)
+            except Exception:
+                if deleting_dir.exists():
+                    deleting_dir.replace(voice_dir)
+                raise
 
-        voice_dir = Path(removed.path)
-        if voice_dir.exists():
-            shutil.rmtree(voice_dir, ignore_errors=True)
+        if deleting_dir.exists():
+            shutil.rmtree(deleting_dir)
         return removed
 
     def _load_index_locked(self) -> dict[str, Any]:
-        payload = _read_json(self.index_path, default=None)
-        if not isinstance(payload, dict):
-            payload = {"schemaVersion": 1, "voices": []}
-        voices = payload.get("voices")
+        if not self.index_path.is_file():
+            raise FileNotFoundError("Voice registry not found")
+        payload = _read_json(self.index_path)
+        if not isinstance(payload, dict) or set(payload) != {"schemaVersion", "voices"}:
+            raise ValueError("Voice registry has invalid fields")
+        if payload["schemaVersion"] != 1:
+            raise ValueError(f"Unsupported voice registry schema: {payload['schemaVersion']}")
+        voices = payload["voices"]
         if not isinstance(voices, list):
-            payload["voices"] = []
+            raise ValueError("Voice registry voices must be an array")
+        for item in voices:
+            if not isinstance(item, dict):
+                raise ValueError("Voice registry entries must be objects")
+            VoiceRecord.from_payload(item)
         return payload
 
     def _find_by_voice_id_locked(self, voice_id: str) -> Optional[VoiceRecord]:
@@ -244,7 +317,7 @@ class VoiceRegistry:
                 return record
         return None
 
-    def _find_by_speaker_locked(self, normalized_speaker: str, *, speak_model_id: Optional[str]) -> Optional[VoiceRecord]:
+    def _find_by_train_name_locked(self, normalized_name: str, *, speak_model_id: Optional[str]) -> Optional[VoiceRecord]:
         index = self._load_index_locked()
         for payload in index["voices"]:
             record = VoiceRecord.from_payload(payload)
@@ -252,6 +325,6 @@ class VoiceRegistry:
                 continue
             if speak_model_id is not None and record.speak_model_id != speak_model_id:
                 continue
-            if record.speaker.strip().lower() == normalized_speaker:
+            if record.train_name.strip().lower() == normalized_name:
                 return record
         return None

@@ -1,221 +1,214 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Annotated, Generic, Literal, Optional, TypeVar
 
 from fastapi import File, Form, UploadFile
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-DEFAULT_ASR_MODEL_SIZE = "large-v3"
-DEFAULT_GENERATION_SEED = 0
-DEFAULT_GENERATION_MAX_NEW_TOKENS = 2048
-DEFAULT_GENERATION_TEMPERATURE = 0.9
-DEFAULT_GENERATION_TOP_P = 1.0
-DEFAULT_GENERATION_REPETITION_PENALTY = 1.05
-DEFAULT_TRAIN_TOKENIZER_MODEL_ID = "Qwen/Qwen3-TTS-Tokenizer-12Hz"
+from api.exceptions import BadRequestException
+
+ResultT = TypeVar("ResultT")
+NonEmptyString = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class BaseRequestModel(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+    model_config = ConfigDict(extra="forbid")
+
+
+class ApiResponse(BaseModel, Generic[ResultT]):
+    model_config = ConfigDict(extra="forbid")
+
+    success: bool
+    data: Optional[ResultT] = None
+    message: Optional[str] = None
+
+
+class HealthResult(BaseModel):
+    status: Literal["healthy"]
+
+
+class AudioResult(BaseModel):
+    audioBase64: str
+    mimeType: Literal["audio/wav"]
+    sampleRate: int
+    durationMs: int
+
+
+class VoiceTrainingResult(BaseModel):
+    voiceId: str
+    trainName: str
+    modelId: str
+
+
+class VoiceItem(BaseModel):
+    voiceType: Literal["builtin", "trained"]
+    voiceId: str
+    speaker: str
+    supportedDialects: list[str]
+    createdAt: str
+
+
+class VoiceListResult(BaseModel):
+    voices: list[VoiceItem]
+
+
+class TranscriptionItem(BaseModel):
+    text: str
+    detectedLanguage: str
+
+
+class TranscriptionResult(BaseModel):
+    results: list[TranscriptionItem]
 
 
 class GenerationOptionsModel(BaseRequestModel):
-    seed: int = Field(default=DEFAULT_GENERATION_SEED)
-    max_new_tokens: Optional[int] = Field(
-        default=DEFAULT_GENERATION_MAX_NEW_TOKENS,
-        validation_alias=AliasChoices("maxNewTokens", "max_new_tokens"),
-        serialization_alias="maxNewTokens",
-    )
-    top_p: Optional[float] = Field(
-        default=DEFAULT_GENERATION_TOP_P,
-        validation_alias=AliasChoices("topP", "top_p"),
-        serialization_alias="topP",
-    )
-    temperature: Optional[float] = DEFAULT_GENERATION_TEMPERATURE
-    repetition_penalty: Optional[float] = Field(
-        default=DEFAULT_GENERATION_REPETITION_PENALTY,
-        validation_alias=AliasChoices("repetitionPenalty", "repetition_penalty"),
-        serialization_alias="repetitionPenalty",
-    )
+    seed: Annotated[int, Field(ge=0)]
+    maxNewTokens: Annotated[int, Field(gt=0)]
+    temperature: Annotated[float, Field(gt=0)]
+    topP: Annotated[float, Field(gt=0, le=1)]
+    repetitionPenalty: Annotated[float, Field(gt=0)]
 
 
 class AudioRequestModel(GenerationOptionsModel):
-    text: str
-    language: str = "Auto"
-    responseFormat: Literal["base64", "wav"] = "base64"
+    text: NonEmptyString
+    language: NonEmptyString
 
 
 class ModelBoundAudioRequestModel(AudioRequestModel):
-    modelId: str
+    modelId: NonEmptyString
 
 
 class VoiceDesignRequest(ModelBoundAudioRequestModel):
-    instruct: str
+    instruct: NonEmptyString
 
 
 class CustomVoiceRequest(ModelBoundAudioRequestModel):
-    speaker: str
-    instruct: Optional[str] = None
-    dialect: Optional[str] = None
+    speaker: NonEmptyString
+    instruct: Optional[NonEmptyString] = None
+    dialect: Optional[NonEmptyString] = None
 
 
-class CloneRequestForm(ModelBoundAudioRequestModel):
-    refText: Optional[str] = None
-    xVectorOnlyMode: bool = False
-
-
-@dataclass
 class CloneRequest:
-    form: CloneRequestForm
-    refAudio: UploadFile
-
-    @classmethod
-    def as_form(
-        cls,
-        modelId: str = Form(...),
-        text: str = Form(...),
-        language: str = Form("Auto"),
-        refText: Optional[str] = Form(None),
-        xVectorOnlyMode: bool = Form(False),
-        responseFormat: Literal["base64", "wav"] = Form("base64"),
-        seed: int = Form(DEFAULT_GENERATION_SEED),
-        maxNewTokens: int = Form(DEFAULT_GENERATION_MAX_NEW_TOKENS),
-        topP: float = Form(DEFAULT_GENERATION_TOP_P),
-        temperature: float = Form(DEFAULT_GENERATION_TEMPERATURE),
-        repetitionPenalty: float = Form(DEFAULT_GENERATION_REPETITION_PENALTY),
-        refAudio: UploadFile = File(...),
-    ) -> "CloneRequest":
-        return cls(
-            form=CloneRequestForm(
-                modelId=modelId,
-                text=text,
-                language=language,
-                refText=refText,
-                xVectorOnlyMode=xVectorOnlyMode,
-                responseFormat=responseFormat,
-                seed=seed,
-                max_new_tokens=maxNewTokens,
-                top_p=topP,
-                temperature=temperature,
-                repetition_penalty=repetitionPenalty,
-            ),
-            refAudio=refAudio,
-        )
+    def __init__(
+        self,
+        modelId: Annotated[str, Form(min_length=1, pattern=r".*\S.*")],
+        text: Annotated[str, Form(min_length=1, pattern=r".*\S.*")],
+        language: Annotated[str, Form(min_length=1, pattern=r".*\S.*")],
+        xVectorOnlyMode: Annotated[bool, Form()],
+        seed: Annotated[int, Form(ge=0)],
+        maxNewTokens: Annotated[int, Form(gt=0)],
+        temperature: Annotated[float, Form(gt=0)],
+        topP: Annotated[float, Form(gt=0, le=1)],
+        repetitionPenalty: Annotated[float, Form(gt=0)],
+        refAudio: Annotated[UploadFile, File()],
+        refText: Annotated[Optional[str], Form()] = None,
+    ):
+        self.modelId = modelId.strip()
+        self.text = text.strip()
+        self.language = language.strip()
+        self.refText = (refText or "").strip() or None
+        self.xVectorOnlyMode = xVectorOnlyMode
+        self.seed = seed
+        self.maxNewTokens = maxNewTokens
+        self.temperature = temperature
+        self.topP = topP
+        self.repetitionPenalty = repetitionPenalty
+        self.refAudio = refAudio
 
     async def to_payload(self) -> dict:
-        payload = self.form.model_dump(exclude_none=True)
-        payload["refAudioBytes"] = await self.refAudio.read()
-        payload["refAudioFilename"] = self.refAudio.filename
-        return payload
+        if not self.xVectorOnlyMode and not self.refText:
+            raise BadRequestException("refText is required when xVectorOnlyMode is false")
+        audio_bytes = await self.refAudio.read()
+        if not audio_bytes:
+            raise BadRequestException("refAudio must not be empty")
+        return {
+            "modelId": self.modelId,
+            "text": self.text,
+            "language": self.language,
+            "refText": self.refText,
+            "xVectorOnlyMode": self.xVectorOnlyMode,
+            "seed": self.seed,
+            "maxNewTokens": self.maxNewTokens,
+            "temperature": self.temperature,
+            "topP": self.topP,
+            "repetitionPenalty": self.repetitionPenalty,
+            "refAudioBytes": audio_bytes,
+            "refAudioFilename": self.refAudio.filename,
+        }
 
 
-class TrainVoiceRequestForm(BaseRequestModel):
-    modelId: str
-    speakerName: str
-    sample_texts: list[str] = Field(
-        validation_alias=AliasChoices("sampleTexts", "sample_texts"),
-        serialization_alias="sampleTexts",
-    )
-    language: str = "Auto"
-    batchSize: int = 8
-    lr: float = 2e-6
-    numEpochs: int = 3
-
-
-@dataclass
 class TrainVoiceRequest:
-    form: TrainVoiceRequestForm
-    refAudio: UploadFile
-    sampleAudios: list[UploadFile]
-
-    @classmethod
-    def as_form(
-        cls,
-        modelId: str = Form(...),
-        speakerName: str = Form(...),
-        sampleTexts: list[str] = Form(...),
-        language: str = Form("Auto"),
-        batchSize: int = Form(8),
-        lr: float = Form(2e-6),
-        numEpochs: int = Form(3),
-        refAudio: UploadFile = File(...),
-        sampleAudios: list[UploadFile] = File(...),
-    ) -> "TrainVoiceRequest":
-        return cls(
-            form=TrainVoiceRequestForm(
-                modelId=modelId,
-                speakerName=speakerName,
-                sample_texts=sampleTexts,
-                language=language,
-                batchSize=batchSize,
-                lr=lr,
-                numEpochs=numEpochs,
-            ),
-            refAudio=refAudio,
-            sampleAudios=sampleAudios,
-        )
+    def __init__(
+        self,
+        modelId: Annotated[str, Form(min_length=1, pattern=r".*\S.*")],
+        trainName: Annotated[str, Form(min_length=1, pattern=r".*\S.*")],
+        sampleTexts: Annotated[list[NonEmptyString], Form(min_length=1)],
+        batchSize: Annotated[int, Form(gt=0)],
+        learningRate: Annotated[float, Form(gt=0)],
+        numEpochs: Annotated[int, Form(gt=0)],
+        refAudio: Annotated[UploadFile, File()],
+        sampleAudios: Annotated[list[UploadFile], File(min_length=1)],
+    ):
+        self.modelId = modelId.strip()
+        self.trainName = trainName.strip()
+        self.sampleTexts = sampleTexts
+        self.batchSize = batchSize
+        self.learningRate = learningRate
+        self.numEpochs = numEpochs
+        self.refAudio = refAudio
+        self.sampleAudios = sampleAudios
 
     async def to_payload(self) -> dict:
-        sample_texts = self.form.sample_texts
-        if len(self.sampleAudios) != len(sample_texts):
-            raise ValueError("`sampleAudios` and `sampleTexts` must have the same length")
-        if not self.sampleAudios:
-            raise ValueError("`sampleAudios` must be a non-empty list")
+        if len(self.sampleAudios) != len(self.sampleTexts):
+            raise BadRequestException("训练音频与文本的数量必须一致")
 
         samples = []
-        for upload_file, sample_text in zip(self.sampleAudios, sample_texts):
+        for upload_file, sample_text in zip(self.sampleAudios, self.sampleTexts):
+            audio_bytes = await upload_file.read()
+            if not audio_bytes:
+                raise BadRequestException("训练音频不能为空文件")
             samples.append(
                 {
-                    "audioBytes": await upload_file.read(),
+                    "audioBytes": audio_bytes,
                     "audioFilename": upload_file.filename,
                     "text": sample_text,
                 }
             )
 
-        payload = self.form.model_dump(exclude_none=True)
-        payload.pop("sample_texts", None)
-        payload["tokenizerModelId"] = DEFAULT_TRAIN_TOKENIZER_MODEL_ID
-        payload["samples"] = samples
-        payload["refAudioBytes"] = await self.refAudio.read()
-        payload["refAudioFilename"] = self.refAudio.filename
-        return payload
+        ref_audio_bytes = await self.refAudio.read()
+        if not ref_audio_bytes:
+            raise BadRequestException("参考音频不能为空文件")
+        return {
+            "modelId": self.modelId,
+            "trainName": self.trainName,
+            "batchSize": self.batchSize,
+            "learningRate": self.learningRate,
+            "numEpochs": self.numEpochs,
+            "samples": samples,
+            "refAudioBytes": ref_audio_bytes,
+            "refAudioFilename": self.refAudio.filename,
+        }
 
 
-class TranscribeRequestForm(BaseRequestModel):
-    language: str = "Auto"
-    modelSize: str = Field(default=DEFAULT_ASR_MODEL_SIZE)
-
-
-@dataclass
 class TranscribeRequest:
-    form: TranscribeRequestForm
-    audios: list[UploadFile]
-
-    @classmethod
-    def as_form(
-        cls,
-        language: str = Form("Auto"),
-        modelSize: str = Form(DEFAULT_ASR_MODEL_SIZE),
-        audios: list[UploadFile] = File(...),
-    ) -> "TranscribeRequest":
-        return cls(
-            form=TranscribeRequestForm(
-                language=language,
-                modelSize=modelSize,
-            ),
-            audios=audios,
-        )
+    def __init__(
+        self,
+        language: Annotated[str, Form(min_length=1, pattern=r".*\S.*")],
+        modelId: Annotated[str, Form(min_length=1, pattern=r".*\S.*")],
+        audios: Annotated[list[UploadFile], File(min_length=1)],
+    ):
+        self.language = language.strip()
+        self.modelId = modelId.strip()
+        self.audios = audios
 
     async def to_payload(self) -> dict:
-        if not self.audios:
-            raise ValueError("`audios` must be a non-empty list")
-
-        payload = self.form.model_dump(exclude_none=True)
-        payload["audios"] = []
+        payload = {
+            "language": self.language,
+            "modelId": self.modelId,
+            "audios": [],
+        }
         for upload_file in self.audios:
             audio_bytes = await upload_file.read()
-            if not audio_bytes:
-                raise ValueError(f"`audios` contains an empty file: {upload_file.filename or 'unknown'}")
             payload["audios"].append(
                 {
                     "audioBytes": audio_bytes,
@@ -226,5 +219,4 @@ class TranscribeRequest:
 
 
 class CancelRequest(BaseRequestModel):
-    requestId: str = Field(min_length=1)
-    kind: Literal["translate", "voiceDesign", "clone", "customVoice", "trainVoice"]
+    requestId: NonEmptyString

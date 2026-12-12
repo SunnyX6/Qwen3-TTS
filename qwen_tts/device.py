@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import subprocess
-import sys
+import gc
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -56,25 +55,7 @@ def is_mps_available(torch_module: Any) -> bool:
 
 
 def detect_mps_device_name() -> str:
-    fallback = "Apple Metal (MPS)"
-    if sys.platform != "darwin":
-        return fallback
-    try:
-        result = subprocess.run(
-            ["system_profiler", "SPDisplaysDataType"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=True,
-        )
-    except Exception:
-        return fallback
-
-    for raw_line in result.stdout.splitlines():
-        line = raw_line.strip()
-        if line.startswith("Chipset Model:"):
-            return line.split(":", 1)[1].strip() or fallback
-    return fallback
+    return "Apple Metal (MPS)"
 
 
 def infer_device_mode(device: str) -> str:
@@ -118,13 +99,13 @@ def resolve_device(
 
     if normalized.startswith("cuda:"):
         if not torch_module.cuda.is_available() or torch_module.cuda.device_count() == 0:
-            raise RuntimeError(f"Requested device `{normalized}` but CUDA is not available")
+            raise RuntimeError(f"Device is not available: {normalized}")
         try:
             index = int(normalized.split(":", 1)[1])
         except ValueError as exc:
             raise RuntimeError(f"Invalid CUDA device: {normalized}") from exc
         if index < 0 or index >= torch_module.cuda.device_count():
-            raise RuntimeError(f"CUDA device out of range: {normalized}")
+            raise RuntimeError(f"CUDA device is out of range: {normalized}")
         if set_cuda_device:
             torch_module.cuda.set_device(index)
         return ResolvedDevice(
@@ -135,7 +116,7 @@ def resolve_device(
 
     if normalized == "mps":
         if not is_mps_available(torch_module):
-            raise RuntimeError("Requested device `mps` but MPS is not available")
+            raise RuntimeError("MPS is not available")
         return ResolvedDevice(
             device="mps",
             device_mode="MPS",
@@ -145,15 +126,30 @@ def resolve_device(
     raise RuntimeError(f"Unsupported device: {requested}")
 
 
-def get_cpu_confirmation_reason(requested: str, resolved: ResolvedDevice) -> Optional[str]:
-    if resolved.device != "cpu":
-        return None
-    normalized = normalize_requested_device(requested)
-    if normalized == "cpu":
-        return "CPU mode was explicitly requested."
-    if normalized in ("", "auto"):
-        return "No CUDA or MPS device detected."
-    return None
+def parse_dtype(value: str):
+    torch = _load_torch()
+    normalized = str(value).strip().lower()
+    if normalized in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if normalized in ("fp16", "float16", "half"):
+        return torch.float16
+    if normalized in ("fp32", "float32"):
+        return torch.float32
+    raise ValueError(f"Unsupported data type: {value}")
+
+
+def release_vram(device: str) -> None:
+    torch = _load_torch()
+    normalized = str(device).strip().lower()
+    gc.collect()
+    if normalized.startswith("cuda:"):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
+    elif normalized == "mps":
+        torch.mps.synchronize()
+        torch.mps.empty_cache()
+    gc.collect()
 
 
 def get_flash_attn_validation_errors(
@@ -168,23 +164,23 @@ def get_flash_attn_validation_errors(
     resolved_mode = str(device_mode or infer_device_mode(device or "")).upper()
     if resolved_mode != "CUDA":
         return [
-            "`--flash-attn` is enabled, but FlashAttention requires CUDA.",
-            "Please switch to a CUDA device or start again with `--no-flash-attn`.",
+            "--flash-attn is enabled, but FlashAttention requires CUDA.",
+            "Select a CUDA device or start with --no-flash-attn.",
         ]
 
     try:
         import flash_attn  # noqa: F401
     except ModuleNotFoundError:
         return [
-            "`--flash-attn` is enabled, but the `flash_attn` package is not installed.",
-            f"Please install `flash_attn` in the current environment. See: {FLASH_ATTN_DOC_URL}",
-            "If you do not want to install it, start again with `--no-flash-attn`.",
+            "--flash-attn is enabled, but flash_attn is not installed.",
+            f"Install flash_attn in the current environment. See {FLASH_ATTN_DOC_URL}",
+            "Start with --no-flash-attn if FlashAttention is not required.",
         ]
     except Exception as exc:
         return [
-            f"`flash_attn` is installed but failed to import: {type(exc).__name__}: {exc}",
-            f"Please fix the `flash_attn` installation in the current environment. See: {FLASH_ATTN_DOC_URL}",
-            "If you do not want to use it, start again with `--no-flash-attn`.",
+            f"flash_attn is installed but could not be imported: {type(exc).__name__}: {exc}",
+            f"Repair the flash_attn installation. See {FLASH_ATTN_DOC_URL}",
+            "Start with --no-flash-attn if FlashAttention is not required.",
         ]
 
     return []

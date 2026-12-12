@@ -31,7 +31,7 @@ def _read_json(path: Path, default: Any = None) -> Any:
 @dataclass(frozen=True)
 class VoicePackageConfig:
     schema_version: int
-    speaker: str
+    train_name: str
     slot_id: int
     speak_model_id: str
     tokenizer_type: str
@@ -41,21 +41,40 @@ class VoicePackageConfig:
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "VoicePackageConfig":
+        required_fields = {
+            "schemaVersion",
+            "trainName",
+            "slotId",
+            "speakModelId",
+            "tokenizerType",
+            "ttsModelType",
+            "adapterType",
+            "loraRank",
+        }
+        if not required_fields.issubset(payload):
+            raise ValueError("Voice package metadata is incomplete")
+        if payload["schemaVersion"] != 1:
+            raise ValueError(f"Unsupported voice package schema: {payload['schemaVersion']}")
+        if type(payload["slotId"]) is not int or type(payload["loraRank"]) is not int:
+            raise ValueError("Voice package slotId and loraRank must be integers")
+        text_fields = required_fields - {"schemaVersion", "slotId", "loraRank"}
+        if any(not isinstance(payload[field], str) or not payload[field].strip() for field in text_fields):
+            raise ValueError("Voice package text fields must be non-empty strings")
         return cls(
-            schema_version=int(payload.get("schemaVersion", 1)),
-            speaker=str(payload["speaker"]),
-            slot_id=int(payload.get("slotId", 3000)),
-            speak_model_id=str(payload["speakModelId"]),
-            tokenizer_type=str(payload["tokenizerType"]),
-            tts_model_type=str(payload["ttsModelType"]),
-            adapter_type=str(payload.get("adapterType", "lora")),
-            lora_rank=int(payload.get("loraRank", 16)),
+            schema_version=payload["schemaVersion"],
+            train_name=payload["trainName"],
+            slot_id=payload["slotId"],
+            speak_model_id=payload["speakModelId"],
+            tokenizer_type=payload["tokenizerType"],
+            tts_model_type=payload["ttsModelType"],
+            adapter_type=payload["adapterType"],
+            lora_rank=payload["loraRank"],
         )
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "schemaVersion": self.schema_version,
-            "speaker": self.speaker,
+            "trainName": self.train_name,
             "slotId": self.slot_id,
             "speakModelId": self.speak_model_id,
             "tokenizerType": self.tokenizer_type,
@@ -86,14 +105,14 @@ class VoicePackage:
         root_dir = root_dir.resolve()
         payload = _read_json(root_dir / "meta.json", default=None)
         if not isinstance(payload, dict):
-            raise FileNotFoundError(f"Voice package meta missing: {root_dir / 'meta.json'}")
+            raise FileNotFoundError("Voice package metadata not found")
         return cls(root_dir=root_dir, config=VoicePackageConfig.from_payload(payload))
 
 
 def save_voice_package(
     *,
     output_dir: Path,
-    speaker: str,
+    train_name: str,
     speak_model_id: str,
     tokenizer_type: str,
     tts_model_type: str,
@@ -110,7 +129,7 @@ def save_voice_package(
     save_file(tensors, str(model_dir / VOICE_WEIGHTS_FILENAME))
     config = VoicePackageConfig(
         schema_version=1,
-        speaker=speaker,
+        train_name=train_name,
         slot_id=slot_id,
         speak_model_id=speak_model_id,
         tokenizer_type=tokenizer_type,
@@ -126,7 +145,7 @@ def activate_voice_package(model, package: VoicePackage) -> Iterator[None]:
     package_tensors = package.load_tensors()
     speaker_embedding = package_tensors.get(SPEAKER_EMBEDDING_KEY)
     if speaker_embedding is None:
-        raise ValueError(f"Voice package missing `{SPEAKER_EMBEDDING_KEY}` tensor")
+        raise ValueError(f"Voice package is missing tensor: {SPEAKER_EMBEDDING_KEY}")
 
     inject_lora_adapters(model.talker, rank=package.config.lora_rank, alpha=package.config.lora_rank)
     previous_lora_state = collect_lora_state_dict(model.talker)
@@ -152,9 +171,9 @@ def activate_voice_package(model, package: VoicePackage) -> Iterator[None]:
         )
     load_lora_state_dict(model.talker, package_lora_state)
     model.config.talker_config.spk_id = dict(previous_spk_id)
-    model.config.talker_config.spk_id[package.config.speaker.lower()] = slot_id
+    model.config.talker_config.spk_id[package.config.train_name.lower()] = slot_id
     model.config.talker_config.spk_is_dialect = dict(previous_spk_is_dialect)
-    model.config.talker_config.spk_is_dialect[package.config.speaker.lower()] = False
+    model.config.talker_config.spk_is_dialect[package.config.train_name.lower()] = False
     if previous_supported_speakers is not None:
         model.supported_speakers = model.config.talker_config.spk_id.keys()
 

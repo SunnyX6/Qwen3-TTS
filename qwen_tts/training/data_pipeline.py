@@ -39,14 +39,15 @@ def encode_training_records(
     cancel_fn: Optional[Callable[[], None]] = None,
 ) -> list[dict[str, Any]]:
     if batch_size <= 0:
-        raise ValueError("Tokenizer batch size must be greater than 0")
+        raise ValueError("Tokenizer batch size must be greater than zero")
     if not records:
-        raise ValueError("Training records are empty")
+        raise ValueError("Training records must not be empty")
 
     tokenizer = Qwen3TTSTokenizer.from_pretrained(
         tokenizer_model_path,
         device_map=device,
         models_dir=models_dir,
+        local_files_only=True,
     )
 
     encoded_records: list[dict[str, Any]] = []
@@ -80,11 +81,11 @@ def encode_training_records(
         if len(pending_records) >= batch_size:
             flush_batch()
             if log_fn is not None:
-                log_fn(f"Encoded audio codes for {min(index, len(records))}/{len(records)} samples")
+                log_fn(f"Encoded {min(index, len(records))}/{len(records)} training audio samples")
 
     flush_batch()
     if log_fn is not None:
-        log_fn(f"Prepared encoded training records: {len(encoded_records)}")
+        log_fn(f"Prepared {len(encoded_records)} encoded training records")
     return encoded_records
 
 
@@ -101,7 +102,7 @@ def encode_training_jsonl(
 ) -> list[dict[str, Any]]:
     raw_records = read_jsonl(input_jsonl)
     if not raw_records:
-        raise ValueError(f"Training jsonl is empty: {input_jsonl}")
+        raise ValueError(f"Training JSONL must not be empty: {input_jsonl}")
     encoded_records = encode_training_records(
         records=raw_records,
         tokenizer_model_path=tokenizer_model_path,

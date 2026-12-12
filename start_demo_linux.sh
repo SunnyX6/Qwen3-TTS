@@ -24,7 +24,7 @@ if [[ ! -x "${ENV_PYTHON}" ]]; then
   echo "  conda create --prefix \"${ENV_DIR}\" python=3.12 -y" >&2
   echo "  conda activate \"${ENV_DIR}\"" >&2
   echo "  # install a matching PyTorch build from https://pytorch.org/get-started/locally/" >&2
-  echo "  pip install -e \".[runtime]\"" >&2
+  echo "  pip install -e \".[inference]\"" >&2
   echo "  # optional: if you want FlashAttention, also install:" >&2
   echo "  \"${ENV_PYTHON}\" -m pip install flash-attn --no-build-isolation" >&2
   exit 1

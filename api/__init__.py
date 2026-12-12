@@ -1,2 +1,1 @@
-"""FastAPI service package for Qwen3-TTS."""
-
+"""Qwen3-TTS API."""

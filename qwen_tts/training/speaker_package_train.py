@@ -13,9 +13,8 @@ try:
     from accelerate import Accelerator
 except ModuleNotFoundError as exc:
     raise ModuleNotFoundError(
-        "Fine-tuning requires `accelerate`, which is not installed by default. "
-        "Install a PyTorch build that matches your machine from https://pytorch.org/get-started/locally/, "
-        "then install runtime dependencies with: pip install -e \".[runtime]\""
+        "Voice training requires accelerate. Install a PyTorch build that matches the target device, "
+        "then install the inference dependencies with: pip install -e \".[inference]\""
     ) from exc
 
 from qwen_tts import Qwen3TTSModel
@@ -38,7 +37,7 @@ def _parse_dtype(value: str) -> torch.dtype:
         return torch.float16
     if normalized in {"fp32", "float32"}:
         return torch.float32
-    raise ValueError(f"Unsupported dtype: {value}")
+    raise ValueError(f"Unsupported data type: {value}")
 
 
 def _mixed_precision(dtype: str) -> str:
@@ -53,18 +52,18 @@ def _mixed_precision(dtype: str) -> str:
 @dataclass(frozen=True)
 class SpeakerPackageTrainConfig:
     train_model_id: str
-    runtime_model_id: str
+    speak_model_id: str
     tokenizer_model_id: str
     train_jsonl: Optional[Path]
     output_dir: Path
-    speaker_name: str
+    train_name: str
     device: str
     dtype: str
     flash_attn: bool
     batch_size: int
     lr: float
     num_epochs: int
-    models_dir: Optional[Path]
+    models_dir: Path
     train_records: Optional[list[dict[str, Any]]] = None
     gradient_accumulation_steps: int = 4
     lora_rank: int = 16
@@ -74,7 +73,7 @@ class SpeakerPackageTrainConfig:
 class SpeakerPackageTrainResult:
     package_dir: Path
     train_model_id: str
-    runtime_model_id: str
+    speak_model_id: str
     tokenizer_type: str
     tts_model_type: str
     slot_id: int
@@ -134,25 +133,25 @@ class SpeakerPackageTrainer(nn.Module):
         return outputs.loss + 0.3 * sub_talker_loss
 
 
-def _validate_model_pair(train_model_id: str, runtime_model_id: str) -> tuple[str, str]:
+def _validate_model_pair(train_model_id: str, speak_model_id: str) -> tuple[str, str]:
     register_qwen3_tts_auto_classes()
-    train_config = AutoConfig.from_pretrained(train_model_id)
-    runtime_config = AutoConfig.from_pretrained(runtime_model_id)
+    train_config = AutoConfig.from_pretrained(train_model_id, local_files_only=True)
+    speak_config = AutoConfig.from_pretrained(speak_model_id, local_files_only=True)
 
     if getattr(train_config, "tts_model_type", None) != "base":
-        raise ValueError(f"Training source model must be a Base model: {train_model_id}")
-    if getattr(runtime_config, "tts_model_type", None) != "custom_voice":
-        raise ValueError(f"Runtime backbone must be a CustomVoice model: {runtime_model_id}")
+        raise ValueError(f"The training model must be a Base model: {train_model_id}")
+    if getattr(speak_config, "tts_model_type", None) != "custom_voice":
+        raise ValueError(f"The speech model must be a CustomVoice model: {speak_model_id}")
 
-    if getattr(train_config, "tokenizer_type", None) != getattr(runtime_config, "tokenizer_type", None):
-        raise ValueError("Training Base model and runtime CustomVoice model must use the same tokenizer type")
-    if getattr(train_config, "tts_model_size", None) != getattr(runtime_config, "tts_model_size", None):
-        raise ValueError("Training Base model and runtime CustomVoice model must use the same model size")
+    if getattr(train_config, "tokenizer_type", None) != getattr(speak_config, "tokenizer_type", None):
+        raise ValueError("The training and speech models must use the same tokenizer type")
+    if getattr(train_config, "tts_model_size", None) != getattr(speak_config, "tts_model_size", None):
+        raise ValueError("The training and speech models must have the same model size")
 
     train_talker = getattr(train_config, "talker_config", None)
-    runtime_talker = getattr(runtime_config, "talker_config", None)
-    if train_talker is None or runtime_talker is None:
-        raise ValueError("Qwen3-TTS config is missing talker_config")
+    speak_talker = getattr(speak_config, "talker_config", None)
+    if train_talker is None or speak_talker is None:
+        raise ValueError("Qwen3-TTS model configuration is missing talker_config")
 
     comparable_fields = [
         "hidden_size",
@@ -164,19 +163,19 @@ def _validate_model_pair(train_model_id: str, runtime_model_id: str) -> tuple[st
         "num_code_groups",
     ]
     for field_name in comparable_fields:
-        if getattr(train_talker, field_name, None) != getattr(runtime_talker, field_name, None):
+        if getattr(train_talker, field_name, None) != getattr(speak_talker, field_name, None):
             raise ValueError(
-                f"Training Base model and runtime CustomVoice model mismatch on talker_config.{field_name}"
+                f"The training and speech models differ at talker_config.{field_name}"
             )
 
-    return str(getattr(runtime_config, "tokenizer_type")), str(getattr(runtime_config, "tts_model_type"))
+    return str(getattr(speak_config, "tokenizer_type")), str(getattr(speak_config, "tts_model_type"))
 
 
 def _load_initial_speaker_embedding(dataset: TTSDataset, qwen_model) -> torch.Tensor:
     if qwen_model.speaker_encoder is None:
-        raise ValueError("Training source model does not expose `speaker_encoder`; use a Base model")
+        raise ValueError("The training model has no speaker_encoder; use a Base model")
     if len(dataset) == 0:
-        raise ValueError("Training dataset is empty")
+        raise ValueError("Training records must not be empty")
 
     reference_mel = dataset[0]["ref_mel"]
     model_dtype = next(qwen_model.parameters()).dtype
@@ -195,9 +194,11 @@ def train_speaker_package(
 ) -> SpeakerPackageTrainResult:
     if cancel_fn is not None:
         cancel_fn()
-    tokenizer_type, runtime_tts_model_type = _validate_model_pair(
-        config.train_model_id,
-        config.runtime_model_id,
+    train_model_path = str(config.models_dir / config.train_model_id)
+    speak_model_path = str(config.models_dir / config.speak_model_id)
+    tokenizer_type, speak_tts_model_type = _validate_model_pair(
+        train_model_path,
+        speak_model_path,
     )
     register_qwen3_tts_auto_classes()
     train_dtype = _parse_dtype(config.dtype)
@@ -206,10 +207,11 @@ def train_speaker_package(
         mixed_precision=_mixed_precision(config.dtype),
     )
     train_wrapper = Qwen3TTSModel.from_pretrained(
-        config.train_model_id,
+        train_model_path,
         dtype=train_dtype,
         attn_implementation="flash_attention_2" if config.flash_attn else None,
         models_dir=config.models_dir,
+        local_files_only=True,
     )
     if cancel_fn is not None:
         cancel_fn()
@@ -218,8 +220,8 @@ def train_speaker_package(
     elif config.train_jsonl is not None:
         train_records = read_jsonl(config.train_jsonl)
     else:
-        raise ValueError("Either `train_records` or `train_jsonl` is required")
-    dataset_config = AutoConfig.from_pretrained(config.train_model_id)
+        raise ValueError("Either train_records or train_jsonl is required")
+    dataset_config = AutoConfig.from_pretrained(train_model_path, local_files_only=True)
     dataset = TTSDataset(train_records, train_wrapper.processor, dataset_config)
     dataloader = DataLoader(
         dataset,
@@ -247,8 +249,8 @@ def train_speaker_package(
 
     if log_fn is not None:
         log_fn(
-            "Starting speaker package training "
-            f"(epochs={config.num_epochs}, batch_size={config.batch_size}, lr={config.lr})"
+            "Starting voice package training "
+            f"(epochs={config.num_epochs}, batchSize={config.batch_size}, learningRate={config.lr})"
         )
 
     last_loss: Optional[float] = None
@@ -278,10 +280,10 @@ def train_speaker_package(
         cancel_fn()
     package = save_voice_package(
         output_dir=config.output_dir,
-        speaker=config.speaker_name,
-        speak_model_id=config.runtime_model_id,
+        train_name=config.train_name,
+        speak_model_id=config.speak_model_id,
         tokenizer_type=tokenizer_type,
-        tts_model_type=runtime_tts_model_type,
+        tts_model_type=speak_tts_model_type,
         speaker_embedding=unwrapped_trainer.speaker_embedding.detach().cpu(),
         lora_state_dict=collect_lora_state_dict(unwrapped_trainer.qwen_model.talker),
         slot_id=3000,
@@ -290,15 +292,15 @@ def train_speaker_package(
     if log_fn is not None:
         summary = "unknown" if last_loss is None else f"{last_loss:.4f}"
         log_fn(
-            f"Exported speaker package: {package.root_dir} "
-            f"(slotId={package.config.slot_id}, loraRank={package.config.lora_rank}, lastLoss={summary})"
+            f"Exported voice package: {package.root_dir} "
+            f"(slotId={package.config.slot_id}, loraRank={package.config.lora_rank}, finalLoss={summary})"
         )
     return SpeakerPackageTrainResult(
         package_dir=package.root_dir,
         train_model_id=config.train_model_id,
-        runtime_model_id=config.runtime_model_id,
+        speak_model_id=config.speak_model_id,
         tokenizer_type=tokenizer_type,
-        tts_model_type=runtime_tts_model_type,
+        tts_model_type=speak_tts_model_type,
         slot_id=package.config.slot_id,
         adapter_type=package.config.adapter_type,
         lora_rank=package.config.lora_rank,

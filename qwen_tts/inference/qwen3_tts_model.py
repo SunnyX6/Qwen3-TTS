@@ -212,7 +212,7 @@ class Qwen3TTSModel:
                 raise ModuleNotFoundError(
                     "Loading Qwen3-TTS with `device_map` requires `accelerate`, which is not installed by default. "
                     f"Install a PyTorch build that matches your machine from {PYTORCH_INSTALL_URL}, "
-                    "then install runtime dependencies with: pip install -e \".[runtime]\""
+                    "then install the inference dependencies with: pip install -e \".[inference]\""
                 ) from exc
 
         register_qwen3_tts_auto_classes()
@@ -223,7 +223,11 @@ class Qwen3TTSModel:
                 f"AutoModel returned {type(model)}, expected Qwen3TTSForConditionalGeneration. "
             )
 
-        processor = AutoProcessor.from_pretrained(resolved_model_ref, fix_mistral_regex=True,)
+        processor = AutoProcessor.from_pretrained(
+            resolved_model_ref,
+            fix_mistral_regex=True,
+            local_files_only=kwargs.get("local_files_only", False),
+        )
 
         return cls(
             model=model,
@@ -255,7 +259,7 @@ class Qwen3TTSModel:
         supported = {str(item).lower() for item in self._builtin_speakers}
         if self.voice_registry is not None and self.base_model_id:
             for record in self.voice_registry.list(speak_model_id=self.base_model_id):
-                supported.add(record.speaker.lower())
+                supported.add(record.train_name.lower())
         return supported or None
 
     def _builtin_speakers_set(self) -> set[str]:

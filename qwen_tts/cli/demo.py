@@ -29,7 +29,7 @@ import numpy as np
 import torch
 
 from .. import Qwen3TTSModel, VoiceClonePromptItem
-from ..device import get_cpu_confirmation_reason, resolve_device, validate_flash_attn
+from ..device import resolve_device, validate_flash_attn
 
 
 def _title_case_display(s: str) -> str:
@@ -54,7 +54,7 @@ def _dtype_from_str(s: str) -> torch.dtype:
         return torch.float16
     if s in ("fp32", "float32"):
         return torch.float32
-    raise ValueError(f"Unsupported torch dtype: {s}. Use bfloat16/float16/float32.")
+    raise ValueError(f"Unsupported torch data type: {s}. Use bfloat16, float16, or float32.")
 
 
 def _maybe(v):
@@ -226,7 +226,7 @@ def _normalize_audio(wav, eps=1e-12, clip=True):
         else:
             y = y / (m + eps)
     else:
-        raise TypeError(f"Unsupported dtype: {x.dtype}")
+        raise TypeError(f"Unsupported data type: {x.dtype}")
 
     if clip:
         y = np.clip(y, -1.0, 1.0)
@@ -630,10 +630,6 @@ def main(argv=None) -> int:
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-
-    if resolved_device.device == "cpu":
-        cpu_reason = get_cpu_confirmation_reason(args.device, resolved_device) or "Using CPU mode."
-        print(f"{cpu_reason} Running demo on CPU will be very slow.", file=sys.stderr)
 
     dtype = _dtype_from_str(args.dtype)
     attn_impl = "flash_attention_2" if args.flash_attn else None

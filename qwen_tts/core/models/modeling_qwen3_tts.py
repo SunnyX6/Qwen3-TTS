@@ -27,7 +27,7 @@ from torch import nn
 from torch.nn import functional as F
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
-from transformers.generation import GenerationMixin
+from transformers.generation import GenerationMixin, StoppingCriteriaList
 from transformers.integrations import use_kernel_forward_from_hub
 from transformers.masking_utils import (create_causal_mask,
                                         create_sliding_window_causal_mask)
@@ -1653,6 +1653,7 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
         subtalker_top_p=None,
         subtalker_top_k=None,
         subtalker_temperature=None,
+        subtalker_stopping_criteria=None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         r"""
@@ -1675,6 +1676,7 @@ class Qwen3TTSTalkerForConditionalGeneration(Qwen3TTSTalkerTextPreTrainedModel, 
                 top_p=subtalker_top_p,
                 top_k=subtalker_top_k,
                 temperature=subtalker_temperature,
+                stopping_criteria=subtalker_stopping_criteria,
                 output_hidden_states=False,
                 return_dict_in_generate=True,
             )
@@ -1904,7 +1906,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
             force_download=kwargs.pop("force_download", False),
             proxies=kwargs.pop("proxies", None),
             resume_download=kwargs.pop("resume_download", None),
-            local_files_only=kwargs.pop("local_files_only", False),
+            local_files_only=local_files_only,
             token=kwargs.pop("use_auth_token", None),
             revision=kwargs.pop("revision", None),
         )
@@ -1914,6 +1916,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
         speech_tokenizer = Qwen3TTSTokenizer.from_pretrained(
             speech_tokenizer_dir,
             *model_args,
+            local_files_only=local_files_only,
             **kwargs,
         )
         model.load_speech_tokenizer(speech_tokenizer)
@@ -1926,7 +1929,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
             force_download=kwargs.pop("force_download", False),
             proxies=kwargs.pop("proxies", None),
             resume_download=kwargs.pop("resume_download", None),
-            local_files_only=kwargs.pop("local_files_only", False),
+            local_files_only=local_files_only,
             token=kwargs.pop("use_auth_token", None),
             revision=kwargs.pop("revision", None),
         )
@@ -2038,6 +2041,7 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
         subtalker_temperature: float = 0.9,
         eos_token_id: Optional[int] = None,
         repetition_penalty: float = 1.05,
+        stopping_criteria: Optional[StoppingCriteriaList] = None,
         **kwargs,
     ):
         talker_kwargs = {
@@ -2056,6 +2060,8 @@ class Qwen3TTSForConditionalGeneration(Qwen3TTSPreTrainedModel, GenerationMixin)
             if eos_token_id is not None
             else self.config.talker_config.codec_eos_token_id,
             "repetition_penalty": repetition_penalty,
+            "stopping_criteria": stopping_criteria,
+            "subtalker_stopping_criteria": stopping_criteria,
             "suppress_tokens": [
                 i
                 for i in range(self.config.talker_config.vocab_size - 1024, self.config.talker_config.vocab_size)

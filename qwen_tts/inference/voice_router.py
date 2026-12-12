@@ -22,7 +22,7 @@ def resolve_speaker_route(
 ) -> SpeakerRoute:
     normalized = speaker.strip()
     if not normalized:
-        raise ValueError("Speaker is required")
+        raise ValueError("speaker must not be empty")
 
     builtin_map = {str(item).strip().lower(): str(item).strip() for item in builtin_speakers if str(item).strip()}
     builtin_speaker = builtin_map.get(normalized.lower())
@@ -30,7 +30,7 @@ def resolve_speaker_route(
         return SpeakerRoute(kind="builtin", speaker=builtin_speaker)
 
     if voice_registry is None:
-        raise ValueError(f"Unsupported speakers: [{speaker}]")
+        raise ValueError(f"Unsupported speaker: [{speaker}]")
 
-    record = voice_registry.require_speaker(normalized, speak_model_id=speak_model_id)
-    return SpeakerRoute(kind="custom", speaker=record.speaker, record=record)
+    record = voice_registry.require_train_name(normalized, speak_model_id=speak_model_id)
+    return SpeakerRoute(kind="custom", speaker=record.train_name, record=record)

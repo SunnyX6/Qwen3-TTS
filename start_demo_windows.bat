@@ -25,7 +25,7 @@ if not exist "%ENV_DIR%\python.exe" (
   echo   conda create --prefix "%ENV_DIR%" python=3.12 -y 1>&2
   echo   conda activate "%ENV_DIR%" 1>&2
   echo   REM install a matching PyTorch build from https://pytorch.org/get-started/locally/ 1>&2
-  echo   pip install -e ".[runtime]" 1>&2
+  echo   pip install -e ".[inference]" 1>&2
   echo   REM optional: if you want FlashAttention, also install: 1>&2
   echo   "%ENV_DIR%\python.exe" -m pip install flash-attn --no-build-isolation 1>&2
   set "EXIT_CODE=1"
